@@ -1,0 +1,277 @@
+class SCAlWedadReservedTripConfirmationEmail
+{
+    public static void main(Args _args)
+    {
+        SCAlWedadReservedTripDetailsTable reservation;
+
+        if (!_args || !_args.record() || _args.dataset() != tableNum(SCAlWedadReservedTripDetailsTable))
+        {
+            throw error("@SCAlWedadLabels:ReservedTripDetails_NoReservationSelected");
+        }
+
+        reservation = _args.record();
+
+        SCAlWedadReservedTripConfirmationEmail::send(reservation);
+    }
+
+    public static void send(SCAlWedadReservedTripDetailsTable _reservation)
+    {
+        str recipient;
+        int attachmentCount;
+
+        if (!_reservation || !_reservation.RecId)
+        {
+            throw error("@SCAlWedadLabels:ReservedTripDetails_NoReservationSelected");
+        }
+
+        recipient = SCAlWedadReservedTripConfirmationEmail::primaryWorkerEmail(_reservation.Worker);
+
+        if (!recipient)
+        {
+            throw error("@SCAlWedadLabels:ReservedTripDetails_NoPrimaryEmail");
+        }
+
+        if (!SysEmailDistributor::validateEmails(recipient))
+        {
+            throw error(strFmt("@SCAlWedadLabels:ReservedTripDetails_InvalidPrimaryEmail", recipient));
+        }
+
+        attachmentCount = SCAlWedadReservedTripConfirmationEmail::sendEmail(_reservation, recipient);
+
+        info(strFmt("@SCAlWedadLabels:ReservedTripDetails_EmailSent", recipient, attachmentCount));
+    }
+
+    private static str primaryWorkerEmail(HcmWorkerRecId _workerRecId)
+    {
+        HcmWorker                  hcmWorker;
+        DirPartyLocation           dirPartyLocation;
+        LogisticsElectronicAddress logisticsElectronicAddress;
+
+        if (!_workerRecId)
+        {
+            return '';
+        }
+
+        hcmWorker = HcmWorker::find(_workerRecId);
+
+        if (!hcmWorker.Person)
+        {
+            return '';
+        }
+
+        select firstonly Locator from logisticsElectronicAddress
+            exists join dirPartyLocation
+                where dirPartyLocation.Party == hcmWorker.Person
+                   && dirPartyLocation.Location == logisticsElectronicAddress.Location
+                   && logisticsElectronicAddress.Type == LogisticsElectronicAddressMethodType::Email
+                   && logisticsElectronicAddress.IsPrimary == NoYes::Yes;
+
+        return logisticsElectronicAddress.Locator;
+    }
+
+    private static int sendEmail(SCAlWedadReservedTripDetailsTable _reservation, str _recipient)
+    {
+        SysMailerMessageBuilder messageBuilder = new SysMailerMessageBuilder();
+        SysIMailerNonInteractive mailer = SysMailerFactory::getNonInteractiveMailer();
+        int attachmentCount;
+
+        messageBuilder
+            .setFrom(SCAlWedadReservedTripConfirmationEmail::senderEmail(_recipient), SCAlWedadReservedTripConfirmationEmail::companyName())
+            .addTo(_recipient, _reservation.WorkerEnglishName)
+            .setSubject("@SCAlWedadLabels:ReservedTripDetails_EmailSubject")
+            .setBody(SCAlWedadReservedTripConfirmationEmail::buildEmailBody(_reservation), false)
+            .setPriority(System.Net.Mail.MailPriority::Normal);
+
+        attachmentCount = SCAlWedadReservedTripConfirmationEmail::addAttachments(messageBuilder, _reservation);
+
+        if (!mailer.sendNonInteractive(messageBuilder.getMessage()))
+        {
+            throw error("@SCAlWedadLabels:ReservedTripDetails_EmailSendFailed");
+        }
+
+        return attachmentCount;
+    }
+
+    private static int addAttachments(SysMailerMessageBuilder _messageBuilder, SCAlWedadReservedTripDetailsTable _reservation)
+    {
+        DocuRef       docuRef;
+        DocuValue     docuValue;
+        container     attachmentData;
+        Filename      filePath;
+        Filename      fileName;
+        Filename      fileExtension;
+        Filename      originalFileName;
+        int           attachmentCount;
+        int           dataId = 1;
+
+        while select docuRef
+            where docuRef.RefTableId == tableNum(SCAlWedadReservedTripDetailsTable)
+               && docuRef.RefRecId == _reservation.RecId
+               && docuRef.RefCompanyId == _reservation.DataAreaId
+        {
+            attachmentData = conNull();
+
+            try
+            {
+                attachmentData = DocumentManagement::getAttachmentAsContainer(docuRef);
+            }
+            catch
+            {
+                attachmentData = conNull();
+            }
+
+            if (conLen(attachmentData) == 0)
+            {
+                continue;
+            }
+
+            docuValue = DocuValue::find(docuRef.ValueRecId);
+            originalFileName = docuValue.originalFileName();
+
+            if (!originalFileName)
+            {
+                originalFileName = docuRef.Name;
+            }
+
+            [filePath, fileName, fileExtension] = Global::fileNameSplit(originalFileName);
+
+            if (!fileName)
+            {
+                fileName = strFmt('ReservationAttachment%1', dataId);
+            }
+
+            if (!fileExtension && docuValue.FileType)
+            {
+                fileExtension = strFmt('.%1', docuValue.FileType);
+            }
+
+            if (!SCAlWedadReservedTripConfirmationEmail::validateFileName(fileName))
+            {
+                fileName = strFmt('ReservationAttachment%1', dataId);
+            }
+
+            try
+            {
+                _messageBuilder.addAttachment(
+                    Binary::constructFromContainer(attachmentData).getMemoryStream(),
+                    fileName + fileExtension);
+            }
+            catch
+            {
+                continue;
+            }
+
+            attachmentCount++;
+            dataId++;
+        }
+
+        return attachmentCount;
+    }
+
+    private static boolean validateFileName(Filename _fileName)
+    {
+        if (!_fileName)
+        {
+            return false;
+        }
+
+        return !strScan(_fileName, '..', 1, strLen(_fileName))
+            && !strScan(_fileName, '\\', 1, strLen(_fileName))
+            && !strScan(_fileName, '/', 1, strLen(_fileName));
+    }
+
+    private static str buildEmailBody(SCAlWedadReservedTripDetailsTable _reservation)
+    {
+        str newLine = '\n';
+
+        return strFmt(
+            'Dear %1,%2%2' +
+            'Your travel reservation has been confirmed.%2%2' +
+            'Reservation Details:%2%2' +
+            'Worker ID: %3%2' +
+            'Worker Name: %1%2' +
+            'Transportation Method: %4%2%2' +
+            'Departure Information:%2' +
+            '- Carrier: %5%2' +
+            '- Flight Number: %6%2' +
+            '- Departure Date: %7%2' +
+            '- Departure Time: %8%2%2' +
+            'Return Information:%2' +
+            '- Carrier: %9%2' +
+            '- Flight Number: %10%2' +
+            '- Return Date: %11%2' +
+            '- Return Time: %12%2%2' +
+            'Thank you.%2%2' +
+            'Best Regards,%2' +
+            '%13',
+            _reservation.WorkerEnglishName,
+            newLine,
+            _reservation.WorkerId,
+            SCAlWedadReservedTripConfirmationEmail::transportationMethodDescription(_reservation.TransportationMethodCode),
+            SCAlWedadReservedTripConfirmationEmail::carrierName(_reservation.DepartureCarrierCode),
+            _reservation.DepartureFlightNumber,
+            SCAlWedadReservedTripConfirmationEmail::formatDate(_reservation.DepartureDate),
+            SCAlWedadReservedTripConfirmationEmail::formatTime(_reservation.DepartureTime),
+            SCAlWedadReservedTripConfirmationEmail::carrierName(_reservation.ReturnCarrierCode),
+            _reservation.ReturnFlightNumber,
+            SCAlWedadReservedTripConfirmationEmail::formatDate(_reservation.ReturnDate),
+            SCAlWedadReservedTripConfirmationEmail::formatTime(_reservation.ReturnTime),
+            SCAlWedadReservedTripConfirmationEmail::companyName());
+    }
+
+    private static str carrierName(Name _carrierCode)
+    {
+        SCAlWedadCarrierSetup carrierSetup;
+
+        select firstonly CarrierName from carrierSetup
+            where carrierSetup.CarrierCode == _carrierCode;
+
+        return carrierSetup.CarrierName ? carrierSetup.CarrierName : _carrierCode;
+    }
+
+    private static str transportationMethodDescription(Name _transportationMethodCode)
+    {
+        SCAlWedadTransportationMethodSetup transportationMethodSetup;
+
+        select firstonly TransportationMethodDescription from transportationMethodSetup
+            where transportationMethodSetup.TransportationMethodCode == _transportationMethodCode;
+
+        return transportationMethodSetup.TransportationMethodDescription ? transportationMethodSetup.TransportationMethodDescription : _transportationMethodCode;
+    }
+
+    private static str formatDate(TransDate _date)
+    {
+        return _date ? date2StrUsr(_date, DateFlags::FormatAll) : '';
+    }
+
+    private static str formatTime(TimeOfDay _time)
+    {
+        return _time ? time2Str(_time, TimeSeparator::Colon, TimeFormat::AMPM) : '';
+    }
+
+    private static str senderEmail(str _fallbackEmail)
+    {
+        SysEmailParameters emailParameters = SysEmailParameters::find();
+        str                sender = SysUserInfo::getUserEmail(curUserId());
+
+        if (!sender || !SysEmailDistributor::validateEmails(sender))
+        {
+            sender = emailParameters.SMTPUserName;
+        }
+
+        if (!sender || !SysEmailDistributor::validateEmails(sender))
+        {
+            sender = _fallbackEmail;
+        }
+
+        return sender;
+    }
+
+    private static str companyName()
+    {
+        CompanyInfo companyInfo = CompanyInfo::find();
+
+        return companyInfo.Name;
+    }
+
+}
